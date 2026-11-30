@@ -58,29 +58,40 @@ def _dist_km(a, b):
              + ((a["lon"] - b["lon"]) * 0.55) ** 2) ** 0.5) * 111
 
 
-def _geocode(query, city=None, city_point=None):
-    """Возвращает {"lat","lon","full_name","type","approx"} или None.
+def _dedup(cands):
+    seen, out = set(), []
+    for c in cands:
+        key = (round(c["lat"], 4), round(c["lon"], 4))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+    return out
 
-    Город работает как «якорь»: сначала пробуем запрос с городом, потом без;
-    среди кандидатов выбираем ближайшего к центру города (до 120 км — это
-    покрывает посёлки-спутники вроде Прохладного, чьи адреса в 2ГИС не
-    содержат названия города). Без города — первый кандидат, как раньше.
 
-    approx=True означает: карты не нашли дом/объект из запроса, а нашли только
-    улицу или населённый пункт целиком — координаты примерные.
+def _geocode_candidates(query, city=None, city_point=None):
+    """Все разумные варианты адреса, лучшие первыми.
+
+    Город — не часть адреса, а якорь: адрес пригорода (посёлок Прохладный,
+    Берёзовский, Белоярский) к городу не приклеивается — это ломает поиск.
+    Вместо этого берём варианты по запросу как есть, отбрасываем явно дальние
+    (> 120 км от центра города — это другой регион) и сортируем по близости.
+    Возвращает список {"lat","lon","full_name","type","approx"}.
     """
     q = query.strip()
-    variants = []
+    texts = [q]
+    # Подсказка «город + запрос» — только дополнительный вариант, не замена:
+    # помогает находить улицу города, когда она без города находится плохо.
     if city and city.lower() not in q.lower():
-        variants.append(f"{city}, {q}")
-    variants.append(q)
-    seen = set()
+        texts.append(f"{city}, {q}")
     exact, approx = [], []
-    for text in variants:
-        if text in seen:
+    for text in texts:
+        items = _geocode_items(text)
+        if not items:
             continue
-        seen.add(text)
-        for item in _geocode_items(text):
+        # Запросы без уточнений сначала возвращают сам населённый пункт —
+        # смотрим глубже, пока не соберём точные совпадения.
+        for item in items[:6]:
             point = item.get("point")
             if not point or "lat" not in point or "lon" not in point:
                 continue
@@ -95,12 +106,43 @@ def _geocode(query, city=None, city_point=None):
                 approx.append(dict(found, approx=True))
         if exact:
             break
-    pool = exact or approx
-    if not pool:
-        return None
+    pool = _dedup(exact or approx)
     if city_point:
         pool.sort(key=lambda f: _dist_km(f, city_point))
-    return pool[0]
+    return pool
+
+
+def _geocode(query, city=None, city_point=None):
+    pool = _geocode_candidates(query, city=city, city_point=city_point)
+    return pool[0] if pool else None
+
+
+def _pick_nearest(from_point, to_variants, mode):
+    """Одним запросом матрицы выбирает реально ближайший вариант назначения."""
+    try:
+        url = f"{MATRIX_URL}?key={TGIS_KEY}&version=2.0"
+        payload = {
+            "points": [{"lat": from_point["lat"], "lon": from_point["lon"]}]
+                      + [{"lat": c["lat"], "lon": c["lon"]} for c in to_variants],
+            "sources": [0],
+            "targets": list(range(1, len(to_variants) + 1)),
+            "transport": TRANSPORT[mode],
+        }
+        data = _http(url, payload)
+        routes = data.get("routes") or []
+        best = None
+        for r in routes:
+            if r.get("status") != "OK":
+                continue
+            idx = int(r.get("target_id", 1)) - 1
+            dur = int(r.get("duration", 0))
+            if 0 <= idx < len(to_variants) and (best is None or dur < best[0]):
+                best = (dur, idx)
+        if best is not None and best[1] > 0:
+            to_variants.insert(0, to_variants.pop(best[1]))
+    except Exception:
+        pass
+    return to_variants
 
 
 def _street_tokens(query, city=None):
@@ -127,25 +169,64 @@ def _travel(from_text, to_text, mode, depart_at=0, city=None):
         return _fail("Неизвестный способ передвижения.")
     city = (city or "").strip()[:100] or None
     city_point = _geocode(city) if city else None
-    from_point = _geocode(from_text, city=city, city_point=city_point)
-    if not from_point:
-        return _fail("Не нашёл адрес отправления. Уточни его: город, улица, дом.")
-    to_point = _geocode(to_text, city=city, city_point=city_point)
-    if not to_point:
-        return _fail("Не нашёл адрес события. Уточни его: город, улица, дом.")
+    from_cands = _geocode_candidates(from_text, city=city, city_point=city_point)
+    if not from_cands:
+        return _fail("Не нашёл адрес отправления. Уточни его: посёлок/город, улица, дом.")
+    to_cands = _geocode_candidates(to_text, city=city, city_point=city_point)
+    if not to_cands:
+        return _fail("Не нашёл адрес события. Уточни его: посёлок/город, улица, дом.")
+
+    from_point = from_cands[0]
+
+    # Одно название улицы бывает и в городе, и в пригородах: из вариантов
+    # точки назначения берём ближайший к месту отправления. Когда варианты
+    # стоят на похожем расстоянии (в пределах 20 км) — это настоящая
+    # неоднозначность, и мы честно показываем список, а не угадываем.
+    to_exact = [c for c in to_cands if not c.get("approx")]
+    to_variants = to_exact[:4] or to_cands[:2]
+    to_variants.sort(key=lambda c: _dist_km(from_point, c))
+    if to_variants:
+        tokens = _street_tokens(to_text, city)
+        for token in tokens:
+            matches = [c for c in to_variants if token in c["full_name"].lower()]
+            if matches and len(matches) < len(to_variants):
+                to_variants = matches
+                break
+        # Фильтр не сузил выбор (совпало слово улицы) и человек не называл
+        # местность — это настоящая неоднозначность: показываем варианты.
+        named = bool(tokens) and to_variants[0]["full_name"].lower().startswith(tokens[0])
+        if not named and len(to_variants) > 1 and _dist_km(from_point, to_variants[1]) - _dist_km(from_point, to_variants[0]) < 20:
+            names = []
+            for c in to_variants[:3]:
+                if c["full_name"] not in names:
+                    names.append(c["full_name"])
+            if len(names) > 1:
+                return _fail("Адрес события встречается в нескольких местах: "
+                             + "; ".join(names) + ". Напиши точнее: посёлок/город, улица, дом.")
+    to_point = to_variants[0] if to_variants else to_cands[0]
+
+    # Когда и «откуда» неоднозначно — сообщаем варианты, чтобы человек выбрал.
+    exact_from = [c for c in from_cands if not c.get("approx")]
+    if len(exact_from) > 1:
+        names = [c["full_name"] for c in exact_from[:3]]
+        if len(set(names)) > 1 and _dist_km(exact_from[0], exact_from[1]) > 3:
+            return _fail("Адрес отправления встречается в нескольких местах: "
+                         + "; ".join(names) + ". Напиши точнее: посёлок/город, улица, дом.")
+
     fallback_city = city
 
     # Защита от «тихой деградации»: просили конкретный дом, а нашли только
-    # улицу или посёлок без упоминания улицы из запроса — лучше честно сказать.
+    # улицу или посёлок целиком. Без города-якоря такой ответ отклоняем,
+    # с якорем — тоже, если названия из запроса в найденном нет.
     for label, point, query in (("отправления", from_point, from_text),
                                 ("события", to_point, to_text)):
         if point.get("approx"):
             tokens = _street_tokens(query, fallback_city)
             full = (point.get("full_name") or "").lower()
-            if tokens and not any(t in full for t in tokens):
+            if not tokens or not fallback_city or not any(t in full for t in tokens):
                 return _fail(
                     f"Карты не нашли точный адрес {label}: вместо него вышел «{point['full_name']}». "
-                    "Допиши город или уточни адрес — иначе время будет неправильным.")
+                    "Допиши город/посёлок и улицу — иначе время будет неправильным.")
 
     distance_m = ((from_point["lat"] - to_point["lat"]) ** 2
                   + (from_point["lon"] - to_point["lon"]) ** 2) ** 0.5 * 111000
