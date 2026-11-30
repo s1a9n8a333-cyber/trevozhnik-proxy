@@ -271,11 +271,103 @@ def _travel(from_text, to_text, mode, depart_at=0, city=None):
     return 200, result
 
 
+def _chain(legs, city):
+    """Вся цепочка дня одним запросом: [{from,to,mode,depart_at}] → минуты.
+
+    Адреса кэшируются внутри вызова: соседние участки делят одну точку,
+    поэтому N участков стоят N+1 геокодирований вместо 2N. Один прогрев
+    сервера на весь день, а не на каждый участок.
+    """
+    if not TGIS_KEY:
+        return _fail("Сервис карт не настроен (нет ключа).")
+    if not isinstance(legs, list) or not legs or len(legs) > 12:
+        return _fail("Цепочка пуста или слишком длинная.")
+    city = (city or "").strip()[:100] or None
+    city_point = _geocode(city) if city else None
+    cache = {}
+
+    def resolve(addr):
+        key = addr.strip().lower()
+        if key in cache:
+            return cache[key]
+        cands = _geocode_candidates(addr, city=city, city_point=city_point)
+        cache[key] = cands[0] if cands else None
+        return cache[key]
+
+    out = []
+    for leg in legs[:12]:
+        frm = str(leg.get("from") or "").strip()[:300]
+        to = str(leg.get("to") or "").strip()[:300]
+        mode = str(leg.get("mode") or "")
+        try:
+            depart_at = int(leg.get("depart_at") or 0)
+        except (TypeError, ValueError):
+            depart_at = 0
+        entry = {"from": frm, "to": to}
+        if mode not in TRANSPORT:
+            out.append(dict(entry, ok=False, error="Неизвестный способ передвижения."))
+            continue
+        if frm.strip().lower() == to.strip().lower():
+            out.append(dict(entry, ok=True, minutes=0, distance_km=0.0))
+            continue
+        from_point = resolve(frm)
+        if not from_point:
+            out.append(dict(entry, ok=False, error="Не нашёл адрес: " + frm))
+            continue
+        to_point = resolve(to)
+        if not to_point:
+            out.append(dict(entry, ok=False, error="Не нашёл адрес: " + to))
+            continue
+        dist_m = ((from_point["lat"] - to_point["lat"]) ** 2
+                  + (from_point["lon"] - to_point["lon"]) ** 2) ** 0.5 * 111000
+        if dist_m < 150:
+            out.append(dict(entry, ok=True, minutes=0, distance_km=0.0,
+                            from_found=from_point.get("full_name") or "",
+                            to_found=to_point.get("full_name") or ""))
+            continue
+        url = f"{MATRIX_URL}?key={TGIS_KEY}&version=2.0"
+        payload = {"points": [{"lat": from_point["lat"], "lon": from_point["lon"]},
+                              {"lat": to_point["lat"], "lon": to_point["lon"]}],
+                   "sources": [0], "targets": [1], "transport": TRANSPORT[mode]}
+        depart_ts = depart_at if 0 < depart_at <= int(time.time()) + 14 * 86400 else int(time.time()) + 600
+        if mode == "transit":
+            start = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(depart_ts))
+            payload["public_transport_params"] = {
+                "start_time": start,
+                "transport": ["bus", "metro", "tram", "trolleybus",
+                              "suburban_train", "mcd", "shuttle_bus"],
+                "max_result_count": 1}
+        elif depart_at > 0:
+            payload["departure_time"] = depart_ts
+        try:
+            data = _http(url, payload)
+        except Exception:
+            out.append(dict(entry, ok=False, error="Сервис карт временно недоступен."))
+            continue
+        routes = data.get("routes") or []
+        if not routes or routes[0].get("status") != "OK":
+            out.append(dict(entry, ok=False, error="Маршрут не построился: " + to))
+            continue
+        minutes = max(1, round(int(routes[0]["duration"]) / 60))
+        distance_km = round(int(routes[0].get("distance", 0)) / 100) / 10
+        out.append(dict(entry, ok=True, minutes=minutes, distance_km=distance_km,
+                        from_found=from_point.get("full_name") or "",
+                        to_found=to_point.get("full_name") or ""))
+    return 200, {"ok": True, "legs": out}
+
+
 def handle_body(raw):
     try:
         body = json.loads(raw or "{}")
     except Exception:
         return _fail("Некорректный запрос.")
+    if isinstance(body.get("legs"), list):
+        try:
+            return _chain(body.get("legs"), str(body.get("city") or ""))
+        except urllib.error.URLError:
+            return _fail("Сервис карт временно недоступен.")
+        except Exception:
+            return _fail("Не удалось посчитать цепочку. Укажи время вручную.")
     from_text = str(body.get("from") or "").strip()[:300]
     to_text = str(body.get("to") or "").strip()[:300]
     mode = str(body.get("mode") or "")
