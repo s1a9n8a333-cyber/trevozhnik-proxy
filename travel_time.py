@@ -21,13 +21,20 @@ import re
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 TGIS_KEY = os.environ.get("TGIS_KEY", "")
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 GEOCODE_URL = "https://catalog.api.2gis.com/3.0/items/geocode"
 MATRIX_URL = "https://routing.api.2gis.com/get_dist_matrix"
 TRANSPORT = {"transit": "public_transport", "walk": "walking", "car": "driving"}
-TIMEOUT = 15
+TIMEOUT = 10
+
+# Найденные адреса живут в памяти процесса до суток — повторные запросы
+# с теми же адресами не дёргают геокодер снова.
+GEOCODE_CACHE = {}
+GEOCODE_TTL = 24 * 3600
+POOL = ThreadPoolExecutor(max_workers=6)
 
 # Слова, которые не помогают проверить, тот ли адрес нашли карты.
 GENERIC_WORDS = {
@@ -47,10 +54,18 @@ def _http(url, payload=None):
 
 
 def _geocode_items(query):
+    key = query.strip().lower()
+    hit = GEOCODE_CACHE.get(key)
+    if hit and time.time() - hit[0] < GEOCODE_TTL:
+        return hit[1]
     url = (f"{GEOCODE_URL}?q={urllib.parse.quote(query)}"
            f"&fields=items.point,items.full_name,items.type&key={TGIS_KEY}")
     data = _http(url)
-    return (data.get("result") or {}).get("items") or []
+    items = (data.get("result") or {}).get("items") or []
+    GEOCODE_CACHE[key] = (time.time(), items)
+    if len(GEOCODE_CACHE) > 5000:
+        GEOCODE_CACHE.clear()
+    return items
 
 
 def _dist_km(a, b):
@@ -294,37 +309,19 @@ def _chain(legs, city):
         cache[key] = cands[0] if cands else None
         return cache[key]
 
-    out = []
+    # Сначала разрешаем ВСЕ уникальные адреса параллельно — не ждём друг друга.
+    unique = []
     for leg in legs[:12]:
-        frm = str(leg.get("from") or "").strip()[:300]
-        to = str(leg.get("to") or "").strip()[:300]
-        mode = str(leg.get("mode") or "")
-        try:
-            depart_at = int(leg.get("depart_at") or 0)
-        except (TypeError, ValueError):
-            depart_at = 0
-        entry = {"from": frm, "to": to}
-        if mode not in TRANSPORT:
-            out.append(dict(entry, ok=False, error="Неизвестный способ передвижения."))
-            continue
-        if frm.strip().lower() == to.strip().lower():
-            out.append(dict(entry, ok=True, minutes=0, distance_km=0.0))
-            continue
-        from_point = resolve(frm)
-        if not from_point:
-            out.append(dict(entry, ok=False, error="Не нашёл адрес: " + frm))
-            continue
-        to_point = resolve(to)
-        if not to_point:
-            out.append(dict(entry, ok=False, error="Не нашёл адрес: " + to))
-            continue
-        dist_m = ((from_point["lat"] - to_point["lat"]) ** 2
-                  + (from_point["lon"] - to_point["lon"]) ** 2) ** 0.5 * 111000
-        if dist_m < 150:
-            out.append(dict(entry, ok=True, minutes=0, distance_km=0.0,
-                            from_found=from_point.get("full_name") or "",
-                            to_found=to_point.get("full_name") or ""))
-            continue
+        for a in (str(leg.get("from") or "").strip()[:300], str(leg.get("to") or "").strip()[:300]):
+            if a and a.strip().lower() not in cache and a.strip().lower() not in [u.strip().lower() for u in unique]:
+                unique.append(a)
+    if unique:
+        list(POOL.map(resolve, unique))
+
+    out = [None] * min(len(legs), 12)
+    matrix_jobs = []
+
+    def matrix_for(i, from_point, to_point, mode, depart_at):
         url = f"{MATRIX_URL}?key={TGIS_KEY}&version=2.0"
         payload = {"points": [{"lat": from_point["lat"], "lon": from_point["lon"]},
                               {"lat": to_point["lat"], "lon": to_point["lon"]}],
@@ -339,20 +336,59 @@ def _chain(legs, city):
                 "max_result_count": 1}
         elif depart_at > 0:
             payload["departure_time"] = depart_ts
-        try:
-            data = _http(url, payload)
-        except Exception:
-            out.append(dict(entry, ok=False, error="Сервис карт временно недоступен."))
-            continue
+        data = _http(url, payload)
         routes = data.get("routes") or []
         if not routes or routes[0].get("status") != "OK":
-            out.append(dict(entry, ok=False, error="Маршрут не построился: " + to))
+            return None
+        return max(1, round(int(routes[0]["duration"]) / 60)), \
+            round(int(routes[0].get("distance", 0)) / 100) / 10
+
+    for i, leg in enumerate(legs[:12]):
+        frm = str(leg.get("from") or "").strip()[:300]
+        to = str(leg.get("to") or "").strip()[:300]
+        mode = str(leg.get("mode") or "")
+        try:
+            depart_at = int(leg.get("depart_at") or 0)
+        except (TypeError, ValueError):
+            depart_at = 0
+        entry = {"from": frm, "to": to}
+        if mode not in TRANSPORT:
+            out[i] = dict(entry, ok=False, error="Неизвестный способ передвижения.")
             continue
-        minutes = max(1, round(int(routes[0]["duration"]) / 60))
-        distance_km = round(int(routes[0].get("distance", 0)) / 100) / 10
-        out.append(dict(entry, ok=True, minutes=minutes, distance_km=distance_km,
-                        from_found=from_point.get("full_name") or "",
-                        to_found=to_point.get("full_name") or ""))
+        if frm.strip().lower() == to.strip().lower():
+            out[i] = dict(entry, ok=True, minutes=0, distance_km=0.0)
+            continue
+        from_point = resolve(frm)
+        if not from_point:
+            out[i] = dict(entry, ok=False, error="Не нашёл адрес: " + frm)
+            continue
+        to_point = resolve(to)
+        if not to_point:
+            out[i] = dict(entry, ok=False, error="Не нашёл адрес: " + to)
+            continue
+        dist_m = ((from_point["lat"] - to_point["lat"]) ** 2
+                  + (from_point["lon"] - to_point["lon"]) ** 2) ** 0.5 * 111000
+        if dist_m < 150:
+            out[i] = dict(entry, ok=True, minutes=0, distance_km=0.0,
+                          from_found=from_point.get("full_name") or "",
+                          to_found=to_point.get("full_name") or "")
+            continue
+        matrix_jobs.append((i, entry, from_point, to_point,
+                            POOL.submit(matrix_for, i, from_point, to_point, mode, depart_at)))
+
+    # Маршруты тоже считаются параллельно — цепочка стоит как один участок.
+    for i, entry, from_point, to_point, fut in matrix_jobs:
+        try:
+            res = fut.result(timeout=TIMEOUT + 5)
+        except Exception:
+            res = None
+        if not res:
+            out[i] = dict(entry, ok=False, error="Маршрут не построился: " + entry["to"])
+            continue
+        minutes, distance_km = res
+        out[i] = dict(entry, ok=True, minutes=minutes, distance_km=distance_km,
+                      from_found=from_point.get("full_name") or "",
+                      to_found=to_point.get("full_name") or "")
     return 200, {"ok": True, "legs": out}
 
 
