@@ -321,27 +321,76 @@ def _chain(legs, city):
     out = [None] * min(len(legs), 12)
     matrix_jobs = []
 
-    def matrix_for(i, from_point, to_point, mode, depart_at):
+    def matrix_for(i, from_point, to_point, mode, depart_at, arrive_by):
         url = f"{MATRIX_URL}?key={TGIS_KEY}&version=2.0"
-        payload = {"points": [{"lat": from_point["lat"], "lon": from_point["lon"]},
-                              {"lat": to_point["lat"], "lon": to_point["lon"]}],
-                   "sources": [0], "targets": [1], "transport": TRANSPORT[mode]}
-        depart_ts = depart_at if 0 < depart_at <= int(time.time()) + 14 * 86400 else int(time.time()) + 600
-        if mode == "transit":
-            start = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(depart_ts))
-            payload["public_transport_params"] = {
-                "start_time": start,
-                "transport": ["bus", "metro", "tram", "trolleybus",
-                              "suburban_train", "mcd", "shuttle_bus"],
-                "max_result_count": 1}
-        elif depart_at > 0:
-            payload["departure_time"] = depart_ts
-        data = _http(url, payload)
-        routes = data.get("routes") or []
-        if not routes or routes[0].get("status") != "OK":
+        now_ts = int(time.time())
+        earliest = depart_at if 0 < depart_at <= now_ts + 14 * 86400 else now_ts + 600
+        if not (0 < arrive_by <= now_ts + 14 * 86400):
+            arrive_by = 0
+
+        def query(ts):
+            payload = {"points": [{"lat": from_point["lat"], "lon": from_point["lon"]},
+                                  {"lat": to_point["lat"], "lon": to_point["lon"]}],
+                       "sources": [0], "targets": [1], "transport": TRANSPORT[mode]}
+            if mode == "transit":
+                start = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ts))
+                payload["public_transport_params"] = {
+                    "start_time": start,
+                    "transport": ["bus", "metro", "tram", "trolleybus",
+                                  "suburban_train", "mcd", "shuttle_bus"],
+                    "max_result_count": 1}
+            elif ts > 0:
+                payload["departure_time"] = ts
+            data = _http(url, payload)
+            routes = data.get("routes") or []
+            if not routes or routes[0].get("status") != "OK":
+                return None
+            return int(routes[0]["duration"]), \
+                round(int(routes[0].get("distance", 0)) / 100) / 10
+
+        if mode == "transit" and arrive_by > earliest:
+            # «Прибыть к»: ищем САМЫЙ ПОЗДНИЙ рейс, который ещё успевает.
+            # Прямой запрос «выехать в момент дедлайна» ловит рейс ПОСЛЕ него
+            # и раздувает дорогу до часов ожидания (выход уползает на утро).
+            first = query(earliest)
+            if first is None:
+                return None
+            dur, dist = first
+            if earliest + dur > arrive_by:
+                # Не успеть даже самым ранним рейсом — приложение покажет конфликт.
+                return max(1, round(dur / 60)), dist
+            best = None
+            guess = max(earliest, arrive_by - dur)
+            for _ in range(3):
+                res = query(guess)
+                if res is None:
+                    break
+                d2, dist2 = res
+                arrival = guess + d2
+                if arrival <= arrive_by:
+                    if best is None or guess > best[0]:
+                        best = (guess, d2, dist2)
+                    shift = arrive_by - arrival
+                    if shift < 60:
+                        break
+                    guess += shift
+                else:
+                    shift = arrival - arrive_by
+                    if guess - shift <= earliest or shift < 60:
+                        break
+                    guess -= shift
+            if best is not None:
+                leave_at, _, dist = best
+                # «Длительность» считаем от реального выезда до дедлайна:
+                # приложение покажет «выйти в leave_at», и запас сохранится.
+                return max(1, round((arrive_by - leave_at) / 60)), dist
+            return max(1, round(dur / 60)), dist
+
+        ts = arrive_by if (mode == "driving" and arrive_by) else earliest
+        res = query(ts)
+        if res is None:
             return None
-        return max(1, round(int(routes[0]["duration"]) / 60)), \
-            round(int(routes[0].get("distance", 0)) / 100) / 10
+        return max(1, round(res[0] / 60)), res[1]
 
     for i, leg in enumerate(legs[:12]):
         frm = str(leg.get("from") or "").strip()[:300]
@@ -351,6 +400,10 @@ def _chain(legs, city):
             depart_at = int(leg.get("depart_at") or 0)
         except (TypeError, ValueError):
             depart_at = 0
+        try:
+            arrive_by = int(leg.get("arrive_by") or 0)
+        except (TypeError, ValueError):
+            arrive_by = 0
         entry = {"from": frm, "to": to}
         if mode not in TRANSPORT:
             out[i] = dict(entry, ok=False, error="Неизвестный способ передвижения.")
@@ -374,12 +427,12 @@ def _chain(legs, city):
                           to_found=to_point.get("full_name") or "")
             continue
         matrix_jobs.append((i, entry, from_point, to_point,
-                            POOL.submit(matrix_for, i, from_point, to_point, mode, depart_at)))
+                            POOL.submit(matrix_for, i, from_point, to_point, mode, depart_at, arrive_by)))
 
     # Маршруты тоже считаются параллельно — цепочка стоит как один участок.
     for i, entry, from_point, to_point, fut in matrix_jobs:
         try:
-            res = fut.result(timeout=TIMEOUT + 5)
+            res = fut.result(timeout=TIMEOUT * 4 + 5)  # транспорт ищет лучший рейс в 3-4 запроса
         except Exception:
             res = None
         if not res:
