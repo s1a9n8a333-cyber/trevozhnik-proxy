@@ -373,7 +373,9 @@ def _chain(legs, city):
                 return max(1, round(dur / 60)), dist
             best = None
             guess = max(earliest, arrive_by - dur)
-            for _ in range(3):
+            # Пока ловим один и тот же рейс, прибытие не меняется — поэтому
+            # шагаем вперёд минимум по 20 минут, иначе застрянем на раннем рейсе.
+            for _ in range(6):
                 res = query(guess)
                 if res is None:
                     break
@@ -382,15 +384,15 @@ def _chain(legs, city):
                 if arrival <= arrive_by:
                     if best is None or guess > best[0]:
                         best = (guess, d2, dist2)
-                    shift = arrive_by - arrival
-                    if shift < 60:
+                    nxt = guess + max(arrive_by - arrival, 20 * 60)
+                    if nxt >= arrive_by:
                         break
-                    guess += shift
+                    guess = nxt
                 else:
-                    shift = arrival - arrive_by
-                    if guess - shift <= earliest or shift < 60:
+                    nxt = guess - (arrival - arrive_by)
+                    if nxt <= earliest or (best is not None and nxt <= best[0]):
                         break
-                    guess -= shift
+                    guess = nxt
             if best is not None:
                 leave_at, _, dist = best
                 # «Длительность» считаем от реального выезда до дедлайна:
