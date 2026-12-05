@@ -306,8 +306,20 @@ def _chain(legs, city):
         if key in cache:
             return cache[key]
         cands = _geocode_candidates(addr, city=city, city_point=city_point)
-        cache[key] = cands[0] if cands else None
-        return cache[key]
+        chosen = None
+        if cands:
+            exact = [c for c in cands if not c.get("approx")]
+            if exact:
+                chosen = exact[0]
+            else:
+                # Точного дома нет — берём улицу/местность из запроса,
+                # но НИКОГДА не голый центр города: это тихая подмена адреса.
+                tokens = _street_tokens(addr, city)
+                matches = [c for c in cands
+                           if any(t in c["full_name"].lower() for t in tokens)]
+                chosen = matches[0] if matches else None
+        cache[key] = chosen
+        return chosen
 
     # Сначала разрешаем ВСЕ уникальные адреса параллельно — не ждём друг друга.
     unique = []
