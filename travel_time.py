@@ -467,7 +467,7 @@ def _chain(legs, city):
 # локальный парсер. Текст не сохраняется нигде, кроме памяти запроса.
 #
 # Провайдер выбирается переменными окружения (первый найденный):
-#   GEMINI_KEY      — aistudio.google.com, gemini-2.0-flash
+#   GEMINI_KEY      — aistudio.google.com, модель из GEMINI_MODEL (по умолчанию gemini-2.5-flash)
 #   GROQ_KEY        — console.groq.com, llama-3.3-70b-versatile
 #   OPENROUTER_KEY  — openrouter.ai, модель из LLM_MODEL
 # Без ключей — бесплатный pollinations.ai (без ключа, как есть).
@@ -520,8 +520,9 @@ def _ai_ask(user_text):
     openrouter = os.environ.get("OPENROUTER_KEY", "")
     try:
         if gemini:
+            gemini_model = os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash"
             r = _ai_http(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + gemini,
+                "https://generativelanguage.googleapis.com/v1beta/models/" + gemini_model + ":generateContent?key=" + gemini,
                 {"system_instruction": {"parts": [{"text": AI_SYSTEM}]},
                  "contents": [{"role": "user", "parts": [{"text": user_text}]}],
                  "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1500,
