@@ -513,8 +513,13 @@ def _ai_http(url, payload, headers=None):
         return json.loads(r.read().decode("utf-8"))
 
 
+AI_LAST_ERROR = ""
+
+
 def _ai_ask(user_text):
     """Спросить модель. Возвращает сырой текст ответа или None."""
+    global AI_LAST_ERROR
+    AI_LAST_ERROR = ""
     gemini = os.environ.get("GEMINI_KEY", "")
     groq = os.environ.get("GROQ_KEY", "")
     openrouter = os.environ.get("OPENROUTER_KEY", "")
@@ -551,7 +556,14 @@ def _ai_ask(user_text):
                       "messages": [{"role": "system", "content": AI_SYSTEM},
                                    {"role": "user", "content": user_text}]})
         return (r.get("choices") or [{}])[0].get("message", {}).get("content", "")
-    except Exception:
+    except Exception as e:
+        AI_LAST_ERROR = "%s: %s" % (type(e).__name__, e)
+        try:
+            body = getattr(e, "read", None) and e.read().decode("utf-8", "replace")[:300]
+            if body:
+                AI_LAST_ERROR += " | " + body
+        except Exception:
+            pass
         return None
 
 
@@ -607,7 +619,10 @@ def _parse_day(text, today, weekday):
     data = _ai_extract_json(raw or "")
     checked = _ai_validate(data, today)
     if not checked:
-        return _fail("ИИ не смог разобрать фразу.")
+        resp = {"ok": False, "error": "ИИ не смог разобрать фразу."}
+        if AI_LAST_ERROR:
+            resp["debug"] = AI_LAST_ERROR[:300]
+        return 200, resp
     return 200, {"ok": True, "events": checked["events"], "warnings": checked["warnings"]}
 
 
