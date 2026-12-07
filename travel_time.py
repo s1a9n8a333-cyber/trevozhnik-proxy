@@ -472,7 +472,7 @@ def _chain(legs, city):
 #   OPENROUTER_KEY  — openrouter.ai, модель из LLM_MODEL
 # Без ключей — бесплатный pollinations.ai (без ключа, как есть).
 
-AI_TIMEOUT = 25
+AI_TIMEOUT = 55
 
 AI_SYSTEM = """Ты — разборщик голосовой диктовки дел для планировщика дня. Пользователь наговаривает дела на русском. Преврати речь в строгий JSON и НИЧЕГО больше (никаких пояснений, markdown и текста вокруг).
 
@@ -523,8 +523,26 @@ def _ai_ask(user_text):
     gemini = os.environ.get("GEMINI_KEY", "")
     groq = os.environ.get("GROQ_KEY", "")
     openrouter = os.environ.get("OPENROUTER_KEY", "")
-    try:
-        if gemini:
+    # Gemini иногда «думает» дольше таймаута — даём одну повторную попытку.
+    for attempt in (1, 2):
+        try:
+            return _ai_ask_once(user_text, gemini, groq, openrouter)
+        except Exception as e:
+            if attempt == 1 and ("timed out" in str(e).lower() or isinstance(e, TimeoutError)):
+                continue
+            AI_LAST_ERROR = "%s: %s" % (type(e).__name__, e)
+            try:
+                body = getattr(e, "read", None) and e.read().decode("utf-8", "replace")[:300]
+                if body:
+                    AI_LAST_ERROR += " | " + body
+            except Exception:
+                pass
+            return None
+    return None
+
+
+def _ai_ask_once(user_text, gemini, groq, openrouter):
+    if gemini:
             gemini_model = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash"
             r = _ai_http(
                 "https://generativelanguage.googleapis.com/v1beta/models/" + gemini_model + ":generateContent?key=" + gemini,
@@ -534,7 +552,7 @@ def _ai_ask(user_text):
                                       "responseMimeType": "application/json"}})
             return "".join(p.get("text", "") for p in
                            (r.get("candidates") or [{}])[0].get("content", {}).get("parts", []))
-        if groq:
+    if groq:
             r = _ai_http("https://api.groq.com/openai/v1/chat/completions",
                          {"model": "llama-3.3-70b-versatile", "temperature": 0.1, "max_tokens": 1500,
                           "response_format": {"type": "json_object"},
@@ -542,7 +560,7 @@ def _ai_ask(user_text):
                                        {"role": "user", "content": user_text}]},
                          {"Authorization": "Bearer " + groq})
             return (r.get("choices") or [{}])[0].get("message", {}).get("content", "")
-        if openrouter:
+    if openrouter:
             r = _ai_http("https://openrouter.ai/api/v1/chat/completions",
                          {"model": os.environ.get("LLM_MODEL") or "meta-llama/llama-3.3-70b-instruct",
                           "temperature": 0.1, "max_tokens": 1500,
@@ -550,21 +568,12 @@ def _ai_ask(user_text):
                                        {"role": "user", "content": user_text}]},
                          {"Authorization": "Bearer " + openrouter})
             return (r.get("choices") or [{}])[0].get("message", {}).get("content", "")
-        # Без ключей — pollinations.ai, бесплатно и без регистрации.
-        r = _ai_http("https://text.pollinations.ai/openai",
-                     {"model": "openai", "temperature": 0.1, "max_tokens": 1500,
-                      "messages": [{"role": "system", "content": AI_SYSTEM},
-                                   {"role": "user", "content": user_text}]})
-        return (r.get("choices") or [{}])[0].get("message", {}).get("content", "")
-    except Exception as e:
-        AI_LAST_ERROR = "%s: %s" % (type(e).__name__, e)
-        try:
-            body = getattr(e, "read", None) and e.read().decode("utf-8", "replace")[:300]
-            if body:
-                AI_LAST_ERROR += " | " + body
-        except Exception:
-            pass
-        return None
+    # Без ключей — pollinations.ai, бесплатно и без регистрации.
+    r = _ai_http("https://text.pollinations.ai/openai",
+                 {"model": "openai", "temperature": 0.1, "max_tokens": 1500,
+                  "messages": [{"role": "system", "content": AI_SYSTEM},
+                               {"role": "user", "content": user_text}]})
+    return (r.get("choices") or [{}])[0].get("message", {}).get("content", "")
 
 
 _VALID_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
