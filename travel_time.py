@@ -459,11 +459,165 @@ def _chain(legs, city):
     return 200, {"ok": True, "legs": out}
 
 
+# ---------- Разбор диктовки дня через ИИ ----------
+#
+# Живая речь слишком разнообразна для регулярок («а к завтрашним событиям
+# танцы и самбо Новгородцевой 13Б»). Здесь текст разбирает языковая модель,
+# а приложение валидирует результат и при любой проблеме откатывается на
+# локальный парсер. Текст не сохраняется нигде, кроме памяти запроса.
+#
+# Провайдер выбирается переменными окружения (первый найденный):
+#   GEMINI_KEY      — aistudio.google.com, gemini-2.0-flash
+#   GROQ_KEY        — console.groq.com, llama-3.3-70b-versatile
+#   OPENROUTER_KEY  — openrouter.ai, модель из LLM_MODEL
+# Без ключей — бесплатный pollinations.ai (без ключа, как есть).
+
+AI_TIMEOUT = 25
+
+AI_SYSTEM = """Ты — разборщик голосовой диктовки дел для планировщика дня. Пользователь наговаривает дела на русском. Преврати речь в строгий JSON и НИЧЕГО больше (никаких пояснений, markdown и текста вокруг).
+
+Формат ответа:
+{"events":[{"name":"...","date":"YYYY-MM-DD","time":"HH:MM","end":"HH:MM","location":"...","attach":false}],"warnings":["..."]}
+
+Правила:
+- Каждое отдельное дело — отдельный объект. «потом», «затем», «ещё», «а ещё», «также», «и» в перечислении, перечень через запятую — всё это разделители дел.
+- name — короткое название дела как сказал человек, без служебных слов («надо», «нужно», «добавь», «давай», «в течение дня», размышления вслух вроде «эти события могут быть в любое время»).
+- date — дата дела в формате YYYY-MM-DD. «сегодня», «завтра», «послезавтра», дни недели и даты считай от даты, которую сообщит пользователь. Если день не назван — сегодняшняя дата пользователя.
+- time — время начала строго HH:MM (24 часа), если названо. Не названо — пустая строка. НИКОГДА не выдумывай время. «в 17:30 забрать ребенка» — время 17:30 принадлежит именно этому делу, а не соседним.
+- end — HH:MM, если названо окончание или длительность («пробуду полчаса» = +30 минут, «на час» = +60). Иначе пустая строка.
+- location — адрес или место, только если явно названы («на Новгородцевой 13Б», «в детский сад»). Иначе пустая строка.
+- attach: true, если фраза — уточнение адреса УЖЕ СУЩЕСТВУЮЩЕГО события, а не новое дело. Признаки: «X находится на…», «к событиям X и Y адрес …», «для танцев добавить адрес…», «к самбо добавь …». Тогда name — это название существующего события («самбо»), location — адрес. Одна такая фраза на несколько событий («танцы и самбо») = отдельный attach-объект на каждое событие.
+- Если во фразе нет ни одного дела — верни {"events":[],"warnings":["Не расслышал дел — назови, что делаешь и где"]}."""
+
+
+def _ai_extract_json(text):
+    """Вытащить JSON-объект из ответа модели (срезать code-fences и прочее)."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    t = re.sub(r"```(?:json)?", " ", text).strip()
+    start, end = t.find("{"), t.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return json.loads(t[start:end + 1])
+    except Exception:
+        return None
+
+
+def _ai_http(url, payload, headers=None):
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=hdrs)
+    with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _ai_ask(user_text):
+    """Спросить модель. Возвращает сырой текст ответа или None."""
+    gemini = os.environ.get("GEMINI_KEY", "")
+    groq = os.environ.get("GROQ_KEY", "")
+    openrouter = os.environ.get("OPENROUTER_KEY", "")
+    try:
+        if gemini:
+            r = _ai_http(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + gemini,
+                {"system_instruction": {"parts": [{"text": AI_SYSTEM}]},
+                 "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+                 "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1500,
+                                      "responseMimeType": "application/json"}})
+            return "".join(p.get("text", "") for p in
+                           (r.get("candidates") or [{}])[0].get("content", {}).get("parts", []))
+        if groq:
+            r = _ai_http("https://api.groq.com/openai/v1/chat/completions",
+                         {"model": "llama-3.3-70b-versatile", "temperature": 0.1, "max_tokens": 1500,
+                          "response_format": {"type": "json_object"},
+                          "messages": [{"role": "system", "content": AI_SYSTEM},
+                                       {"role": "user", "content": user_text}]},
+                         {"Authorization": "Bearer " + groq})
+            return (r.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        if openrouter:
+            r = _ai_http("https://openrouter.ai/api/v1/chat/completions",
+                         {"model": os.environ.get("LLM_MODEL") or "meta-llama/llama-3.3-70b-instruct",
+                          "temperature": 0.1, "max_tokens": 1500,
+                          "messages": [{"role": "system", "content": AI_SYSTEM},
+                                       {"role": "user", "content": user_text}]},
+                         {"Authorization": "Bearer " + openrouter})
+            return (r.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        # Без ключей — pollinations.ai, бесплатно и без регистрации.
+        r = _ai_http("https://text.pollinations.ai/openai",
+                     {"model": "openai", "temperature": 0.1, "max_tokens": 1500,
+                      "messages": [{"role": "system", "content": AI_SYSTEM},
+                                   {"role": "user", "content": user_text}]})
+        return (r.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    except Exception:
+        return None
+
+
+_VALID_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_VALID_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _ai_validate(data, today):
+    """Жёсткая проверка ответа модели. Всё подозрительное — отклоняем,
+    приложение тогда разберёт текст локально."""
+    if not isinstance(data, dict) or not isinstance(data.get("events"), list):
+        return None
+    events = []
+    for e in data["events"][:20]:
+        if not isinstance(e, dict):
+            return None
+        name = str(e.get("name") or "").strip()[:300]
+        if not name:
+            continue
+        date = str(e.get("date") or "").strip()
+        if not _VALID_DATE.match(date):
+            date = today
+        time_s = str(e.get("time") or "").strip()
+        if time_s and not _VALID_TIME.match(time_s):
+            return None
+        end_s = str(e.get("end") or "").strip()
+        if end_s and not _VALID_TIME.match(end_s):
+            return None
+        if time_s and end_s and end_s <= time_s:
+            end_s = ""
+        events.append({
+            "name": name,
+            "date": date,
+            "time": time_s,
+            "end": end_s,
+            "location": str(e.get("location") or "").strip()[:300],
+            "attach": e.get("attach") is True,
+        })
+    if not events:
+        return None
+    warnings = [str(w)[:200] for w in (data.get("warnings") or []) if isinstance(w, str)][:5]
+    return {"events": events, "warnings": warnings}
+
+
+def _parse_day(text, today, weekday):
+    text = str(text or "").strip()[:2000]
+    if not text:
+        return _fail("Продиктуй дела дня одной фразой.")
+    if not _VALID_DATE.match(today or ""):
+        today = time.strftime("%Y-%m-%d")
+    user = "Сегодня у пользователя %s (%s). Диктовка: %s" % (today, weekday or "", text)
+    raw = _ai_ask(user)
+    data = _ai_extract_json(raw or "")
+    checked = _ai_validate(data, today)
+    if not checked:
+        return _fail("ИИ не смог разобрать фразу.")
+    return 200, {"ok": True, "events": checked["events"], "warnings": checked["warnings"]}
+
+
 def handle_body(raw):
     try:
         body = json.loads(raw or "{}")
     except Exception:
         return _fail("Некорректный запрос.")
+    if isinstance(body.get("parse_day"), str):
+        return _parse_day(body.get("parse_day"), str(body.get("today") or ""),
+                          str(body.get("weekday") or ""))
     if isinstance(body.get("legs"), list):
         try:
             return _chain(body.get("legs"), str(body.get("city") or ""))
