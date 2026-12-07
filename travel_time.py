@@ -678,8 +678,16 @@ if __name__ == "__main__":
         def do_OPTIONS(self):
             self._send(200, {"ok": True})
 
+        def do_GET(self):
+            # Мгновенный ответ для прогрева: не трогает ни карты, ни ИИ,
+            # только будит процесс, чтобы реальный запрос не ждал холодного старта.
+            self._send(200, {"ok": True, "service": "trevozhnik-proxy"})
+
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
+            if self.path.rstrip("/").endswith("wake"):
+                self._send(200, {"ok": True})
+                return
             status, payload = handle_body(self.rfile.read(min(length, 8192)))
             self._send(status, payload)
 
